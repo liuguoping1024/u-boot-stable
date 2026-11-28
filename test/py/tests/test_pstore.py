@@ -355,3 +355,27 @@ def test_pstore_zone_order(ubman):
     finally:
         # Restore the default record sizes
         ubman.restart_uboot()
+
+@pytest.mark.buildconfigspec('cmd_pstore')
+def test_pstore_save_zone_numbers(ubman):
+    """Test that pstore save names the dump records after their zone."""
+
+    ubman.run_command('')
+    ubman.run_command_list([
+        'mw.b 0x%x 0 0x%x' % (PSTORE_ADDR, PSTORE_LENGTH),
+        'pstore set 0x%x 0x%x' % (PSTORE_ADDR, PSTORE_LENGTH)])
+    write_record(ubman, PSTORE_ADDR, PSTORE_SIG, b'====1.0-D\nzone 0\n')
+    # Linux leaves an empty record in the zone of a file that it deletes
+    write_record(ubman, PSTORE_ADDR + 0x1000, PSTORE_SIG, b'')
+    write_record(ubman, PSTORE_ADDR + 0x2000, PSTORE_SIG,
+                 b'====2.0-D\nzone 2\n')
+
+    response = ubman.run_command('pstore display dump 2')
+    assert('zone 2' in response)
+
+    with tempfile.TemporaryDirectory() as outdir:
+        ubman.run_command('pstore save hostfs - %s' % (outdir))
+        assert(sorted(os.listdir(outdir)) ==
+               ['dmesg-ramoops-0', 'dmesg-ramoops-2'])
+        with open('%s/dmesg-ramoops-2' % (outdir), 'rb') as f:
+            assert(f.read() == b'zone 2\n')
