@@ -491,11 +491,10 @@ static int pstore_save(struct cmd_tbl *cmdtp, int flag,  int argc,
 	save_argv[4] = path;
 	save_argv[5] = length;
 
-	/* Save all Dump records */
+	/* Save all Dump records, named after their zone as in Linux */
 	ptr = zones.dump.addr;
 	ptr_end = zones.dump_end;
-	index = 0;
-	while (ptr < ptr_end) {
+	for (index = 0; ptr < ptr_end; index++) {
 		size = pstore_get_buffer(PERSISTENT_RAM_SIG, ptr,
 					 zones.dump.size, buffer);
 		ptr += zones.dump.size;
@@ -514,7 +513,6 @@ static int pstore_save(struct cmd_tbl *cmdtp, int flag,  int argc,
 		snprintf(path, sizeof(path), "%s/dmesg-ramoops-%u%s", argv[3],
 			 index, compressed ? ".enc.z" : "");
 		do_save(cmdtp, flag, 6, save_argv, FS_TYPE_ANY);
-		index++;
 	}
 
 	sprintf(addr, "0x%08lx", (ulong)map_to_sysmem(buffer));

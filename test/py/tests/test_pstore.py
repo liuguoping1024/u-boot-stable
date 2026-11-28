@@ -235,7 +235,7 @@ def test_pstore_zone_layout(ubman):
 
         with tempfile.TemporaryDirectory() as outdir:
             ubman.run_command('pstore save hostfs - %s' % (outdir))
-            with open('%s/dmesg-ramoops-0' % (outdir), 'rb') as f:
+            with open('%s/dmesg-ramoops-1' % (outdir), 'rb') as f:
                 assert(f.read() == dump)
             with open('%s/console-ramoops-0' % (outdir), 'rb') as f:
                 assert(f.read() == text)
