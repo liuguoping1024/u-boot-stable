@@ -8,6 +8,7 @@ import os
 import tempfile
 import shutil
 import struct
+import zlib
 
 PSTORE_ADDR=0x3000000
 PSTORE_LENGTH=0x100000
@@ -57,6 +58,16 @@ def write_record(ubman, addr, sig, data):
         f.write(struct.pack('<III', sig, 0, len(data)) + data)
         f.flush()
         ubman.run_command('host load hostfs - 0x%x %s' % (addr, f.name))
+
+def deflate(data, wbits=-zlib.MAX_WBITS):
+    """Compress data as Linux does for a dump record
+
+    A negative wbits gives deflate data without the zlib header and checksum,
+    which is what Linux 4.17 and later write.
+    """
+
+    compress = zlib.compressobj(wbits=wbits)
+    return compress.compress(data) + compress.flush()
 
 @pytest.mark.buildconfigspec('cmd_pstore')
 def test_pstore_display_all_records(ubman):
@@ -379,3 +390,98 @@ def test_pstore_save_zone_numbers(ubman):
                ['dmesg-ramoops-0', 'dmesg-ramoops-2'])
         with open('%s/dmesg-ramoops-2' % (outdir), 'rb') as f:
             assert(f.read() == b'zone 2\n')
+
+@pytest.mark.buildconfigspec('cmd_pstore')
+@pytest.mark.buildconfigspec('gzip')
+def test_pstore_compressed_dump(ubman):
+    """Test that pstore decompresses the compressed dump records."""
+
+    # Lines that have nothing in common, twice. The second half is found 3 KiB
+    # back, which is within the window of Linux 6.6 and later, and not within
+    # the 2 KiB one of Linux 4.17 to 6.5.
+    half = b''.join(b'%08x\n' % (i * 0x9e3779b1 % 2**32) for i in range(334))
+    text = half * 2
+    # As much as pstore decompresses, 3 times the size of a dump zone, which
+    # is more than Linux writes to a zone
+    limit = b'compressed dump\n' * (3 * 0x1000 // 16)
+    plain = b'plain dump\n'
+    # For each dump zone: the compression flag of the record, its data, and
+    # what pstore save writes for it, None if the record is kept compressed
+    records = [
+        # As Linux 6.6 and later compress, then as Linux 4.17 to 6.5 do
+        (b'C', deflate(text), text),
+        (b'C', deflate(text, -11), text),
+        # Not compressed, after records that were decompressed
+        (b'D', plain, plain),
+        # At the limit once decompressed, then one byte above it
+        (b'C', deflate(limit), limit),
+        (b'C', deflate(limit + b'x'), None),
+        # Cut short
+        (b'C', deflate(text)[:-1], None),
+        # With the zlib header of Linux 4.16 and older
+        (b'C', deflate(text, 12), None),
+        # Not deflate data
+        (b'C', b'\xff' * 32, None),
+    ]
+    # The two windows do not give the same data
+    assert(len(records[0][1]) < len(records[1][1]))
+
+    ubman.run_command('')
+    ubman.run_command_list([
+        'mw.b 0x%x 0 0x%x' % (PSTORE_ADDR, PSTORE_LENGTH),
+        'pstore set 0x%x 0x%x' % (PSTORE_ADDR, PSTORE_LENGTH)])
+    for index, (flag, data, saved) in enumerate(records):
+        write_record(ubman, PSTORE_ADDR + index * 0x1000, PSTORE_SIG,
+                     b'====%d.0-%s\n' % (index, flag) + data)
+
+    response = ubman.run_command('pstore display dump')
+    assert(response.count('**** Dump') == 4)
+    # The last line of each half of the text, in two records
+    assert(response.count(half[-9:-1].decode()) == 4)
+    assert(response.count('compressed dump') == len(limit) // 16)
+    assert('plain dump' in response)
+    assert(response.count('display not available') == 4)
+
+    with tempfile.TemporaryDirectory() as outdir:
+        ubman.run_command('pstore save hostfs - %s' % (outdir))
+        names = []
+        for index, (flag, data, saved) in enumerate(records):
+            name = 'dmesg-ramoops-%d' % (index)
+            if saved is None:
+                # Saved as it is, under the name of a compressed record
+                name, saved = name + '.enc.z', data
+            names.append(name)
+            with open('%s/%s' % (outdir, name), 'rb') as f:
+                assert(f.read() == saved)
+        assert(sorted(os.listdir(outdir)) == sorted(names))
+
+@pytest.mark.buildconfigspec('cmd_pstore')
+@pytest.mark.buildconfigspec('gzip')
+def test_pstore_compressed_dump_no_memory(ubman):
+    """Test that pstore keeps a dump record compressed when memory is short."""
+
+    # One dump zone that the malloc pool has room for once, to read a record,
+    # but not 3 more times, to decompress it
+    malloc_len = int(ubman.config.buildconfig['config_sys_malloc_len'], 0)
+    zone = (malloc_len * 5 // 12) & ~1
+    record = 1 << (zone.bit_length() - 1)
+    data = deflate(b'compressed dump\n')
+
+    ubman.run_command('')
+    try:
+        ubman.run_command('pstore set 0x%x 0x%x 0x%x 0 0 0' %
+                          (PSTORE_ADDR, zone, record))
+        write_record(ubman, PSTORE_ADDR, PSTORE_SIG, b'====1.0-C\n' + data)
+
+        response = ubman.run_command('pstore display')
+        assert('bytes to decompress a record' in response)
+        assert('display not available' in response)
+
+        with tempfile.TemporaryDirectory() as outdir:
+            response = ubman.run_command('pstore save hostfs - %s' % (outdir))
+            assert('bytes to decompress a record' in response)
+            with open('%s/dmesg-ramoops-0.enc.z' % (outdir), 'rb') as f:
+                assert(f.read() == data)
+    finally:
+        # Restore the default record sizes
+        ubman.restart_uboot()
