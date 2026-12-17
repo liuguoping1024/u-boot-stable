@@ -94,3 +94,14 @@ Or saved to an existing directory in an Ext2 or Ext4 partition, e.g. on root
 directory of 1st partition of the 2nd MMC::
 
     => pstore save mmc 1:1 /
+
+Linux compresses the dump records by default (Linux config option
+PSTORE_COMPRESS). With CONFIG_GZIP, U-Boot decompresses the records that Linux
+4.17 and later compress with deflate, which is the default algorithm up to
+Linux 6.5 and the only one since Linux 6.6. It does not decompress a record
+into more than 3 times the size of a dump zone, which is enough for these
+records since Linux 4.20.
+
+When U-Boot cannot decompress a record, 'pstore display' does not show it and
+'pstore save' saves it compressed, in a file whose name ends with ``.enc.z`` as
+in /sys/fs/pstore under Linux.

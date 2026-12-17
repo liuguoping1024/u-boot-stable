@@ -8,6 +8,7 @@
 #include <div64.h>
 #include <fdtdec.h>
 #include <fs.h>
+#include <gzip.h>
 #include <log.h>
 #include <mapmem.h>
 #include <memalign.h>
@@ -149,6 +150,48 @@ static u32 pstore_get_buffer(u32 sig, phys_addr_t buffer, u32 size, char *dest)
 	unmap_sysmem(prb);
 
 	return dest_size;
+}
+
+/**
+ * pstore_unzip() - Decompress the data of a dump record
+ * @src: Compressed data, which follows the header of the record
+ * @size: Length of @src, returns the length of the decompressed data
+ * @zone_size: Size of the dump zones
+ *
+ * Linux 4.17 and later compress the dump records with deflate by default,
+ * without a zlib or gzip header. Since Linux 4.20, the text of such a record
+ * is not larger than 3 times what a zone can hold, so use a buffer of 3 times
+ * the zone size.
+ *
+ * Return: decompressed data, to free() after use, or NULL if @src cannot be
+ * decompressed
+ */
+static char *pstore_unzip(char *src, u32 *size, u32 zone_size)
+{
+	u64 dst_size = (u64)zone_size * 3;
+	unsigned long len = *size;
+	char *dst = NULL;
+
+	if (!IS_ENABLED(CONFIG_GZIP))
+		return NULL;
+
+	/* zunzip() takes the size of its buffer as an int */
+	if (dst_size <= INT_MAX)
+		dst = malloc_cache_aligned(dst_size);
+	if (!dst) {
+		printf("Cannot allocate %llu bytes to decompress a record\n",
+		       dst_size);
+		return NULL;
+	}
+
+	/* On success, len is the length of the data in dst */
+	if (zunzip(dst, dst_size, (unsigned char *)src, &len, 1, 0)) {
+		free(dst);
+		return NULL;
+	}
+	*size = len;
+
+	return dst;
 }
 
 /**
@@ -338,7 +381,7 @@ static int pstore_display(struct cmd_tbl *cmdtp, int flag,  int argc,
 	int type = PSTORE_TYPE_ALL;
 	struct pstore_zones zones;
 	phys_addr_t ptr;
-	char *buffer;
+	char *buffer, *data, *unzipped;
 	u32 size;
 	int header_len = 0;
 	bool compressed;
@@ -399,13 +442,21 @@ static int pstore_display(struct cmd_tbl *cmdtp, int flag,  int argc,
 				continue;
 			}
 
+			data = buffer + header_len;
+			size -= header_len;
+			unzipped = NULL;
 			if (compressed) {
-				printf("Compressed buffer, display not available\n");
-				continue;
+				unzipped = pstore_unzip(data, &size,
+							zones.dump.size);
+				if (!unzipped) {
+					printf("Compressed buffer, display not available\n");
+					continue;
+				}
+				data = unzipped;
 			}
 
-			pstore_print_buffer("Dump", buffer + header_len,
-					    size - header_len);
+			pstore_print_buffer("Dump", data, size);
+			free(unzipped);
 		}
 	}
 
@@ -459,7 +510,7 @@ static int pstore_save(struct cmd_tbl *cmdtp, int flag,  int argc,
 {
 	struct pstore_zones zones;
 	phys_addr_t ptr, ptr_end;
-	char *buffer;
+	char *buffer, *data, *unzipped;
 	char *save_argv[6];
 	char addr[19], length[19];
 	char path[256];
@@ -491,11 +542,10 @@ static int pstore_save(struct cmd_tbl *cmdtp, int flag,  int argc,
 	save_argv[4] = path;
 	save_argv[5] = length;
 
-	/* Save all Dump records */
+	/* Save all Dump records, named after their zone as in Linux */
 	ptr = zones.dump.addr;
 	ptr_end = zones.dump_end;
-	index = 0;
-	while (ptr < ptr_end) {
+	for (index = 0; ptr < ptr_end; index++) {
 		size = pstore_get_buffer(PERSISTENT_RAM_SIG, ptr,
 					 zones.dump.size, buffer);
 		ptr += zones.dump.size;
@@ -509,12 +559,24 @@ static int pstore_save(struct cmd_tbl *cmdtp, int flag,  int argc,
 			continue;
 		}
 
-		sprintf(addr, "0x%08lx", (ulong)map_to_sysmem(buffer + header_len));
-		sprintf(length, "0x%X", size - header_len);
+		data = buffer + header_len;
+		size -= header_len;
+		unzipped = NULL;
+		if (compressed) {
+			/* As in Linux, save it compressed if this fails */
+			unzipped = pstore_unzip(data, &size, zones.dump.size);
+			if (unzipped) {
+				data = unzipped;
+				compressed = false;
+			}
+		}
+
+		sprintf(addr, "0x%08lx", (ulong)map_to_sysmem(data));
+		sprintf(length, "0x%X", size);
 		snprintf(path, sizeof(path), "%s/dmesg-ramoops-%u%s", argv[3],
 			 index, compressed ? ".enc.z" : "");
 		do_save(cmdtp, flag, 6, save_argv, FS_TYPE_ANY);
-		index++;
+		free(unzipped);
 	}
 
 	sprintf(addr, "0x%08lx", (ulong)map_to_sysmem(buffer));
